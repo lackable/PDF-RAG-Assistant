@@ -112,13 +112,3 @@ python delete_pdf.py name_of_pdf_without_extension
 
 ---
 
-## ⚠️ Git & Security Guidelines
-
-This project contains a pre-configured `.gitignore` file to ensure confidential information and heavy files are never uploaded to GitHub.
-The following items are excluded from version control:
-* **`.env` files** containing sensitive API keys.
-* **`chroma_db/`** (local database store).
-* **`sessions/`** (private conversation logs).
-* **`docstore/`** (processed text chunks).
-* **`logs/`** (server & parsing logs).
-* **`content/*.pdf`** (large document files).
