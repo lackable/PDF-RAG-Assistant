@@ -1,114 +1,122 @@
-# PDF RAG Assistant (Stateful & Multi-Turn Chatbot)
+# PDF RAG Assistant
 
-A powerful, high-performance **Retrieval-Augmented Generation (RAG) Assistant** designed for stateful, multi-turn conversations over uploaded PDF documents. The application uses a hybrid search pipeline combining **BM25 keyword matching** and **ChromaDB vector search** with **jina-embeddings-v3**, delivering responses via **Gemini 2.0/2.5 Flash** with token-by-token streaming.
+A single-node conversational RAG service for PDF collections. It uses Docling
+for extraction, Jina Embeddings v3 and Chroma for dense retrieval, BM25 for
+keyword retrieval, Reciprocal Rank Fusion plus Qwen3 reranking, and Gemini for
+answer generation.
 
----
-
-## 🚀 Key Features
-
-* **Advanced PDF Ingestion**: Parallel processing using `docling` and `pypdf` with OCR support.
-* **Hybrid Search Retrieval**: Combines semantic retrieval (Dense ChromaDB with `jina-embeddings-v3`) and lexical retrieval (Sparse BM25 via `rank-bm25`) for precision retrieval.
-* **Stateful Conversations**: Multi-turn chat session management (persisted locally under the `sessions/` directory).
-* **Real-time Streaming**: True asynchronous streaming responses using FastAPI and LangChain's Gemini integration.
-* **Interactive Frontend UI**: Sleek, modern, and responsive chat web interface served directly from the FastAPI static folder.
-* **Document Management**: Dedicated script `delete_pdf.py` to seamlessly wipe PDF representations across docstore, ChromaDB, and BM25 index.
-
----
-
-## 📁 Repository Structure
+## Architecture
 
 ```text
-├── content/               # Place your PDF documents here for ingestion
-├── static/                # Frontend web application (index.html, styles, etc.)
-├── pipeline/              # Core RAG components (logger, parser, chunker, embedder, docstore, etc.)
-├── generator/             # Chat response generation models & prompts (Gemini setup)
-├── sessions/              # Persisted chat session transcripts (JSON) [Git Ignored]
-├── chroma_db/             # Chroma database files [Git Ignored]
-├── docstore/              # Processed chunks & BM25 index database [Git Ignored]
-├── logs/                  # System logs [Git Ignored]
-├── app.py                 # FastAPI Web Application entrypoint
-├── ingest.py              # PDF Document Ingestion entrypoint
-├── delete_pdf.py          # Script to remove PDF documents from indices
-├── config.py              # Configuration manager for paths, models, chunk sizes, and batching
-├── requirements.txt       # Python dependencies list
-└── README.md              # Project Documentation
+PDF -> parse/OCR -> chunk -> embed -> docstore + Chroma + BM25
+Browser -> FastAPI/SSE -> classify/rewrite -> hybrid retrieval -> rerank -> Gemini
 ```
 
----
+Chat sessions are stored transactionally in SQLite. Existing JSON sessions are
+imported automatically the first time the application starts and are retained as
+backups.
 
-## 🛠️ Getting Started
+## Requirements
 
-### 1. Clone the Repository
-```bash
-git clone https://github.com/lackable/PDF-RAG-Assistant
-cd "Final PDF Rag"
-```
+- Python 3.11 or 3.12
+- A Google Gemini API key
+- A CUDA-capable GPU is strongly recommended for the local embedding/reranking
+  models. `CUDA_DEVICE=auto` falls back to CPU when CUDA is unavailable.
 
-### 2. Set Up Virtual Environment (Recommended)
-```bash
-# Create a virtual environment
+## Installation on Windows PowerShell
+
+```powershell
 python -m venv .venv
-
-# Activate virtual environment
-# On Windows:
-.venv\Scripts\activate
-# On macOS/Linux:
-source .venv/bin/activate
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
 ```
 
-### 3. Install Dependencies
-```bash
-pip install -r requirements.txt
-```
+Set `GOOGLE_API_KEY` in `.env`. When exposing the server beyond localhost, also
+set a strong `APP_API_KEY` and explicitly configure `CORS_ORIGINS`.
 
-### 4. Configure Environment Variables (`.env`)
-Create a `.env` file in the root of the project:
+## Ingest documents
 
-```env
-# Required: Google Gemini API Key
-GOOGLE_API_KEY=your_gemini_api_key_here
+Put PDFs in `content/`, then run:
 
-# Optional: Custom Gemini Model (Defaults to gemini-2.0-flash)
-GEMINI_MODEL=gemini-2.0-flash
-
-# Optional: HuggingFace Hub Token (for downloading HuggingFace models/embeddings if needed)
-HUGGING_FACE_HUB_TOKEN=your_hugging_face_token_here
-```
-
----
-
-## 📂 Usage
-
-### Step 1: Ingesting PDF Documents
-Place the PDF documents you want to chat with inside the `content/` folder. Then, execute the ingestion pipeline:
-
-```bash
-# Ingest all PDFs in the content directory
+```powershell
 python ingest.py
-
-# Ingest a specific PDF file
-python ingest.py --pdf content/your_document.pdf
-
-# Force re-ingest all PDFs (wipes existing database for those files first)
-python ingest.py --force-reingest
 ```
 
-### Step 2: Running the Web App
-Start the FastAPI backend server:
+Reingest a changed document without deleting the active version first:
 
-```bash
-uvicorn app:app --reload
-```
-Once the server is running, open your web browser and navigate to:
-👉 **[http://127.0.0.1:8000](http://127.0.0.1:8000)** to launch the chat dashboard.
-
-### Step 3: Deleting an Ingested PDF
-If you wish to remove a document and all its embeddings/chunks from the system database:
-
-```bash
-# Run delete script with the PDF stem name (filename without extension)
-python delete_pdf.py name_of_pdf_without_extension
+```powershell
+python ingest.py --pdf content\document.pdf --force-reingest
 ```
 
----
+The replacement is committed only after every page parses and all chunks embed.
+Corpus status is written to `docstore/corpus_manifest.json`.
 
+Existing indexes created before version 3 continue to work, but must be force
+reingested once to apply row-group table splitting and the new chunking version.
+
+## Run the service
+
+```powershell
+python app.py
+```
+
+Open <http://127.0.0.1:8000>. The frontend uses same-origin `/api` requests.
+If `APP_API_KEY` is configured, the browser asks for it once and stores it only
+for the current tab session.
+
+Endpoints:
+
+- `GET /health` — process liveness
+- `GET /ready` — corpus/store readiness
+- `GET/POST /api/sessions` — session management
+- `POST /api/chat` — conversational SSE stream
+- `POST /api/search` — retrieval-only API
+
+### Docker
+
+After configuring `.env`, the same single-node service can be started with:
+
+```powershell
+docker compose up --build
+```
+
+The Compose port is bound to localhost by default. GPU container support depends
+on the host's NVIDIA Container Toolkit and should be configured explicitly for
+the target deployment environment.
+
+## Delete an indexed document
+
+Deletion now requires an explicit document stem and confirmation:
+
+```powershell
+python delete_pdf.py HZL_Annual_Report
+```
+
+Use `--yes` only in controlled automation.
+
+## Tests
+
+The lightweight standard-library suite can run before the ML stack is installed:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Full integration and RAG-quality evaluation require the dependencies and model
+weights. See [ARCHITECTURE_REVIEW.md](ARCHITECTURE_REVIEW.md) for the evaluation
+plan and remaining scaling considerations.
+
+## Security and data handling
+
+- Model output is escaped before Markdown formatting and browser insertion.
+- Session IDs are validated UUIDs and never used as filesystem paths.
+- CORS defaults to local origins.
+- Request and response security limits are enabled.
+- Queries, retrieved passages, and relevant history are sent to Gemini. Review
+  provider retention and compliance settings before using sensitive documents.
+- `.env`, source PDFs, databases, sessions, and logs are ignored by Git.
+
+This remains a single-node design. Use an external database, distributed model
+service, and job queue before horizontally scaling the API.

@@ -11,6 +11,7 @@ from typing import List, Dict, Any
 
 import os
 import torch
+import threading
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -19,7 +20,7 @@ import config
 
 logger = logging.getLogger(__name__)
 
-RERANKER_MODEL = "Qwen/Qwen3-Reranker-0.6B"
+RERANKER_MODEL = config.RERANKER_MODEL
 
 # Prompt template from Qwen3-Reranker official docs
 _SYSTEM_PROMPT = (
@@ -33,6 +34,8 @@ _tokenizer = None
 _token_true_id = None   # token id for "yes"
 _token_false_id = None  # token id for "no"
 _prefix_ids = None      # cached token ids for the assistant prefix "<|im_start|>assistant\n"
+_load_lock = threading.RLock()
+_inference_lock = threading.BoundedSemaphore(config.MODEL_CONCURRENCY)
 
 
 def _build_prompt(query: str, doc: str) -> str:
@@ -42,11 +45,11 @@ def _build_prompt(query: str, doc: str) -> str:
         f"<Instruct>: {_INSTRUCTION}\n"
         f"<Query>: {query}\n"
         f"<Document>: {doc}<|im_end|>\n"
-        f"<|im_start|>assistant\n"
+        f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
     )
 
 
-def _load():
+def _load_unlocked():
     global _model, _tokenizer, _token_true_id, _token_false_id, _prefix_ids
 
     if _model is not None:
@@ -54,7 +57,11 @@ def _load():
 
     logger.info(f"Loading Qwen3-Reranker: {RERANKER_MODEL} (4-bit)")
 
-    _tokenizer = AutoTokenizer.from_pretrained(RERANKER_MODEL, padding_side="left")
+    _tokenizer = AutoTokenizer.from_pretrained(
+        RERANKER_MODEL,
+        padding_side="left",
+        revision=config.RERANKER_MODEL_REVISION,
+    )
 
     # Resolve yes/no token ids once
     _token_true_id = _tokenizer.convert_tokens_to_ids("yes")
@@ -62,33 +69,39 @@ def _load():
     logger.info(f"yes token id={_token_true_id}, no token id={_token_false_id}")
 
     try:
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA unavailable")
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_compute_dtype=torch.float16,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
         )
-        device_map = {"": 0} if torch.cuda.is_available() else "cpu"
         _model = AutoModelForCausalLM.from_pretrained(
             RERANKER_MODEL,
             quantization_config=bnb_config,
-            device_map=device_map,
+            device_map={"": 0},
             attn_implementation="sdpa",
+            revision=config.RERANKER_MODEL_REVISION,
         )
         _model.eval()
         logger.info("Qwen3-Reranker loaded on GPU (4-bit).")
-    except torch.cuda.OutOfMemoryError:
-        logger.warning("CUDA OOM loading reranker. Falling back to CPU fp32.")
-        torch.cuda.empty_cache()
+    except Exception as gpu_error:
+        logger.warning("GPU reranker unavailable (%s); falling back to CPU.", gpu_error)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         gc.collect()
         _model = AutoModelForCausalLM.from_pretrained(
             RERANKER_MODEL,
             device_map="cpu",
+            revision=config.RERANKER_MODEL_REVISION,
         )
         _model.eval()
-    except Exception as e:
-        logger.error(f"Failed to load Qwen3-Reranker: {e}")
-        raise
+
+
+def _load():
+    with _load_lock:
+        _load_unlocked()
 
 
 def unload():
@@ -159,18 +172,23 @@ def rerank(
 
     scores: List[float] = []
     try:
-        for i in range(0, len(prompts), batch_size):
-            batch = prompts[i: i + batch_size]
-            batch_scores = _score_batch(batch)
-            scores.extend(batch_scores)
+        with _inference_lock:
+            for i in range(0, len(prompts), batch_size):
+                batch = prompts[i: i + batch_size]
+                batch_scores = _score_batch(batch)
+                scores.extend(batch_scores)
     except torch.cuda.OutOfMemoryError:
-        logger.warning("CUDA OOM during reranking — retrying with batch_size=1 on CPU.")
+        logger.warning("CUDA OOM during reranking — retrying with batch_size=1.")
         torch.cuda.empty_cache()
         gc.collect()
-        _model.to("cpu")
         scores = []
-        for p in prompts:
-            scores.extend(_score_batch([p]))
+        try:
+            with _inference_lock:
+                for p in prompts:
+                    scores.extend(_score_batch([p]))
+        except Exception as retry_error:
+            logger.error("Reranker retry failed: %s", retry_error)
+            return candidates[:top_n]
     except Exception as e:
         logger.error(f"Reranker inference failed: {e}. Returning unranked candidates.")
         return candidates[:top_n]

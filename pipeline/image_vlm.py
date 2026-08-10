@@ -13,6 +13,15 @@ _model = None
 _processor = None
 _lock = threading.Lock()
 
+
+def _target_device() -> str:
+    requested = str(config.CUDA_DEVICE).lower()
+    if requested == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if requested.startswith("cuda") and not torch.cuda.is_available():
+        return "cpu"
+    return str(config.CUDA_DEVICE)
+
 def _load():
     global _model, _processor
     if _model is not None and _processor is not None:
@@ -31,16 +40,20 @@ def _load():
                 config.IMAGE_VLM_MODEL,
                 quantization_config=bnb_config,
                 device_map="auto",
-                attn_implementation="sdpa"
+                attn_implementation="sdpa",
+                revision=config.IMAGE_VLM_MODEL_REVISION,
             )
         else:
             _model = AutoModelForImageTextToText.from_pretrained(
                 config.IMAGE_VLM_MODEL,
                 device_map="auto",
-                attn_implementation="sdpa"
+                attn_implementation="sdpa",
+                revision=config.IMAGE_VLM_MODEL_REVISION,
             )
             
-        _processor = AutoProcessor.from_pretrained(config.IMAGE_VLM_MODEL)
+        _processor = AutoProcessor.from_pretrained(
+            config.IMAGE_VLM_MODEL, revision=config.IMAGE_VLM_MODEL_REVISION
+        )
         
     except torch.cuda.OutOfMemoryError as e:
         logger.error("CUDA OOM during VLM load. Falling back to CPU.")
@@ -49,9 +62,12 @@ def _load():
         
         _model = AutoModelForImageTextToText.from_pretrained(
             config.IMAGE_VLM_MODEL,
-            device_map="cpu"
+            device_map="cpu",
+            revision=config.IMAGE_VLM_MODEL_REVISION,
         )
-        _processor = AutoProcessor.from_pretrained(config.IMAGE_VLM_MODEL)
+        _processor = AutoProcessor.from_pretrained(
+            config.IMAGE_VLM_MODEL, revision=config.IMAGE_VLM_MODEL_REVISION
+        )
     except Exception as e:
         logger.error(f"Failed to load VLM: {e}")
         raise e
@@ -110,7 +126,8 @@ def summarize_image(pil_img: Image.Image) -> str:
             inputs = _processor(text=text, images=[pil_img], padding=True, return_tensors="pt")
             
             # Move inputs to same device as model
-            inputs = inputs.to(_model.device)
+            model_device = next(_model.parameters()).device
+            inputs = inputs.to(model_device)
             
             generated_ids = _model.generate(**inputs, max_new_tokens=300)
             
@@ -148,12 +165,12 @@ def summarize_image(pil_img: Image.Image) -> str:
             logger.info(f"VLM Response (Fallback): {result_str}")
             
             # Move back to GPU if possible
-            if config.LOAD_VLM_4BIT and "cuda" in config.CUDA_DEVICE:
+            if config.LOAD_VLM_4BIT and _target_device().startswith("cuda"):
                  # 4-bit models cannot be moved easily once loaded, so if we OOMed on 4-bit, 
                  # we just leave it or let accelerate handle it. We will just trust device_map.
                  pass
             else:
-                 _model.to(config.CUDA_DEVICE)
+                 _model.to(_target_device())
                  
             return output_text[0].strip()
         except Exception as e:

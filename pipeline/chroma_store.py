@@ -9,7 +9,7 @@ from .models import ChunkRecord
 logger = logging.getLogger(__name__)
 
 # Initialize client and collection
-client = chromadb.PersistentClient(path=config.CHROMA_DB_PATH)
+client = chromadb.PersistentClient(path=str(config.CHROMA_DB_PATH))
 collection = client.get_or_create_collection(
     name=config.CHROMA_COLLECTION,
     metadata={"hnsw:space": "cosine"}
@@ -53,6 +53,14 @@ def delete_by_pdf(pdf_stem: str):
             logger.info(f"Deleted {len(results['ids'])} vectors for {pdf_stem} from ChromaDB")
     except Exception as e:
         logger.error(f"Failed to delete {pdf_stem} from ChromaDB: {e}")
+        raise
+
+
+def delete_ids(chunk_ids: List[str]) -> None:
+    if not chunk_ids:
+        return
+    collection.delete(ids=chunk_ids)
+    logger.info("Deleted %s stale vectors", len(chunk_ids))
 
 def query(query_embedding: List[float], top_k: int = 5, filter_pdf_stems: List[str] = None) -> List[Dict[str, Any]]:
     where = None

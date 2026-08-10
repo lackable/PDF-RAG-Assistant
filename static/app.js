@@ -2,7 +2,29 @@
  * PDF RAG Assistant - Conversational Frontend
  */
 
-const API_BASE = "http://localhost:8000/api";
+const API_BASE = "/api";
+
+async function apiFetch(url, options = {}, allowKeyPrompt = true) {
+  const requestOptions = { ...options };
+  const headers = new Headers(requestOptions.headers || {});
+  const apiKey = sessionStorage.getItem('pdf_rag_api_key');
+  if (apiKey) headers.set('X-API-Key', apiKey);
+  requestOptions.headers = headers;
+
+  const response = await window.fetch(url, requestOptions);
+  if (
+    response.status === 401 &&
+    response.headers.get('X-API-Key-Required') === 'true' &&
+    allowKeyPrompt
+  ) {
+    const enteredKey = window.prompt('Enter the API key for this PDF RAG service:');
+    if (enteredKey) {
+      sessionStorage.setItem('pdf_rag_api_key', enteredKey);
+      return apiFetch(url, options, false);
+    }
+  }
+  return response;
+}
 
 // State
 let currentSessionId = null;
@@ -85,7 +107,8 @@ function setupEventListeners() {
 
 async function loadSessions() {
   try {
-    const res = await fetch(`${API_BASE}/sessions`);
+    const res = await apiFetch(`${API_BASE}/sessions`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     sessions = await res.json();
     renderSessions();
   } catch (err) {
@@ -120,7 +143,8 @@ function renderSessions() {
     delBtn.onclick = async (e) => { 
       e.stopPropagation(); 
       if(confirm('Delete this chat?')) {
-        await fetch(`${API_BASE}/sessions/${session.id}`, { method: 'DELETE' });
+        const response = await apiFetch(`${API_BASE}/sessions/${session.id}`, { method: 'DELETE' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
         if(currentSessionId === session.id) currentSessionId = null;
         await loadSessions();
         if(currentSessionId) selectSession(currentSessionId);
@@ -142,11 +166,12 @@ function renderSessions() {
 
 async function createNewChat() {
   try {
-    const res = await fetch(`${API_BASE}/sessions`, {
+    const res = await apiFetch(`${API_BASE}/sessions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({})
     });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const session = await res.json();
     currentSessionId = session.id;
     await loadSessions();
@@ -164,7 +189,8 @@ async function selectSession(id) {
   els.chatInputArea.style.display = 'block';
   
   try {
-    const res = await fetch(`${API_BASE}/sessions/${id}/history`);
+    const res = await apiFetch(`${API_BASE}/sessions/${id}/history`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const history = await res.json();
     renderHistory(history);
   } catch (err) {
@@ -195,11 +221,12 @@ function openRenameModal(id, currentName) {
   els.renameConfirmBtn.onclick = async () => {
     const newName = els.renameInput.value.trim();
     if(newName && renameTargetId) {
-      await fetch(`${API_BASE}/sessions/${renameTargetId}/rename`, {
+      const response = await apiFetch(`${API_BASE}/sessions/${renameTargetId}/rename`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: newName })
       });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
       closeRenameModal();
       await loadSessions();
     }
@@ -285,8 +312,10 @@ function appendAssistantMessage(text, state = null, stats = null, sources = null
   let sourcesHtml = '';
   if (sources && sources.length > 0) {
     const items = sources.map(src => {
-      const pageText = src.page_numbers ? ` · Pg ${src.page_numbers}` : '';
-      return `<li><span class="src-pdf" title="${src.pdf_name}">${src.pdf_name}</span>${pageText} · <span class="src-type pill-type-${src.element_type}">${src.element_type}</span></li>`;
+      const pdfName = escapeHtml(src.pdf_name || 'Unknown');
+      const pageText = src.page_numbers ? ` · Pg ${escapeHtml(src.page_numbers)}` : '';
+      const elementType = safeElementType(src.element_type);
+      return `<li><span class="src-pdf" title="${pdfName}">${pdfName}</span>${pageText} · <span class="src-type pill-type-${elementType}">${elementType}</span></li>`;
     }).join('');
     sourcesHtml = `
       <details class="msg-sources-dropdown">
@@ -391,7 +420,7 @@ async function handleSend() {
   
   try {
     const topK = parseInt(els.topkSelect.value) || 5;
-    const response = await fetch(`${API_BASE}/chat`, {
+    const response = await apiFetch(`${API_BASE}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -458,14 +487,19 @@ async function handleSend() {
             tokensValEl.textContent = `${data.input_tokens} in / ${data.output_tokens} out`;
           }
           else if (data.type === 'error') {
-            fullText += `\n\n**Error:** ${data.message}`;
+            fullText += `\n\n**Error:** ${String(data.message || 'Request failed')}`;
+            content.innerHTML = formatMarkdown(fullText);
+            content.appendChild(cursor);
+          }
+          else if (data.type === 'warning') {
+            fullText += `\n\n**Warning:** ${String(data.message || 'Check the cited sources.')}`;
             content.innerHTML = formatMarkdown(fullText);
             content.appendChild(cursor);
           }
           else if (data.type === 'done') {
             clearInterval(timerInterval);
             // Re-load sessions to pick up any auto-renaming
-            loadSessions();
+            await loadSessions();
           }
         } catch(e) {
           console.warn("Parse error on SSE line", line, e);
@@ -485,8 +519,10 @@ async function handleSend() {
     if (sourcesSlot) {
       if (pendingSources.length > 0) {
         const items = pendingSources.map(src => {
-          const pageText = src.page_numbers ? ` · Pg ${src.page_numbers}` : '';
-          return `<li><span class="src-pdf" title="${src.pdf_name}">${src.pdf_name}</span>${pageText} · <span class="src-type pill-type-${src.element_type}">${src.element_type}</span></li>`;
+          const pdfName = escapeHtml(src.pdf_name || 'Unknown');
+          const pageText = src.page_numbers ? ` · Pg ${escapeHtml(src.page_numbers)}` : '';
+          const elementType = safeElementType(src.element_type);
+          return `<li><span class="src-pdf" title="${pdfName}">${pdfName}</span>${pageText} · <span class="src-type pill-type-${elementType}">${elementType}</span></li>`;
         }).join('');
         sourcesSlot.innerHTML = `
           <details class="msg-sources-dropdown">
@@ -535,11 +571,12 @@ function renderChunks(chunks) {
   
   chunks.forEach((chunk, i) => {
     const meta = chunk.metadata || {};
-    const type = meta.element_type || 'text';
-    const source = meta.source_file || 'Unknown';
-    const pages = meta.page_numbers || 'N/A';
+    const type = safeElementType(meta.element_type);
+    const source = escapeHtml(meta.source_file || 'Unknown');
+    const pages = escapeHtml(meta.page_numbers || 'N/A');
     const rawScore = chunk.rerank_score !== undefined ? chunk.rerank_score : chunk.score;
-    const score = (rawScore !== undefined && rawScore !== null) ? rawScore.toFixed(3) : null;
+    const numericScore = Number(rawScore);
+    const score = Number.isFinite(numericScore) ? numericScore.toFixed(3) : null;
     const content = chunk.raw_content || chunk.content || '';
     
     // Identify retrieval source (dense vs bm25 vs both)
@@ -587,8 +624,8 @@ function renderChunks(chunks) {
 function formatMarkdown(text) {
   if (!text) return '';
   
-  // Basic markdown (headers, bold, italic, code)
-  let html = text
+  // Escape untrusted model output before introducing the small set of tags we own.
+  let html = escapeHtml(text)
     .replace(/### (.*$)/gim, '<h3>$1</h3>')
     .replace(/## (.*$)/gim, '<h2>$1</h2>')
     .replace(/# (.*$)/gim, '<h1>$1</h1>')
@@ -602,6 +639,10 @@ function formatMarkdown(text) {
   html = html.replace(/\[(\d+)\]/g, '<span class="citation">[$1]</span>');
 
   return html;
+}
+
+function safeElementType(value) {
+  return ['text', 'table', 'image'].includes(value) ? value : 'text';
 }
 
 function escapeHtml(unsafe) {

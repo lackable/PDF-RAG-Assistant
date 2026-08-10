@@ -1,7 +1,7 @@
 import logging
 from typing import Dict, Any
 from docling_core.types.doc.document import DoclingDocument, PictureItem
-# from . import image_vlm
+import config
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,21 @@ def build_page_markdown(page_no: int, doc_dict: Dict[str, Any]) -> str:
 
     for item, _ in doc.iterate_items():
         if isinstance(item, PictureItem):
+            if config.ENABLE_IMAGE_VLM:
+                try:
+                    from . import image_vlm
+
+                    pil_image = item.get_image(doc)
+                    summary = (
+                        image_vlm.summarize_image(pil_image)
+                        if pil_image is not None
+                        else "[image could not be extracted]"
+                    )
+                except Exception as exc:
+                    logger.warning("Image summarization failed on page %s: %s", page_no, exc)
+                    summary = "[image could not be summarized]"
+                summaries.append(summary)
+                continue
             # Image processing and VLM summarization commented out
             # is_target = False
             # 

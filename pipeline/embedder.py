@@ -1,6 +1,7 @@
 import logging
 import torch
 import gc
+import threading
 from typing import List
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
@@ -11,13 +12,25 @@ from .models import ChunkRecord
 logger = logging.getLogger(__name__)
 
 _model = None
+_load_lock = threading.RLock()
+_inference_lock = threading.BoundedSemaphore(config.MODEL_CONCURRENCY)
 
-def _load():
+
+def _resolve_device() -> str:
+    requested = str(config.CUDA_DEVICE).lower()
+    if requested == "auto":
+        return "cuda:0" if torch.cuda.is_available() else "cpu"
+    if requested.startswith("cuda") and not torch.cuda.is_available():
+        logger.warning("CUDA was requested but is unavailable; using CPU.")
+        return "cpu"
+    return str(config.CUDA_DEVICE)
+
+def _load_unlocked():
     global _model
     if _model is not None:
         return
-        
-    logger.info(f"Loading embedding model: {config.EMBEDDING_MODEL} on {config.CUDA_DEVICE}")
+    device = _resolve_device()
+    logger.info(f"Loading embedding model: {config.EMBEDDING_MODEL} on {device}")
     
     # --- MONKEY PATCH FOR JINA EMBEDDINGS V3 / TRANSFORMERS 4.45+ COMPATIBILITY ---
     try:
@@ -37,7 +50,8 @@ def _load():
         _model = SentenceTransformer(
             config.EMBEDDING_MODEL,
             trust_remote_code=True,
-            device=config.CUDA_DEVICE
+            device=device,
+            revision=config.EMBEDDING_MODEL_REVISION,
         )
     except torch.cuda.OutOfMemoryError:
         logger.error("CUDA OOM loading embedder. Falling back to CPU.")
@@ -49,8 +63,25 @@ def _load():
             device="cpu"
         )
     except Exception as e:
-        logger.error(f"Failed to load embedder: {e}")
-        raise e
+        if device.startswith("cuda"):
+            logger.warning("GPU embedder load failed (%s); retrying on CPU.", e)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            gc.collect()
+            _model = SentenceTransformer(
+                config.EMBEDDING_MODEL,
+                trust_remote_code=True,
+                device="cpu",
+                revision=config.EMBEDDING_MODEL_REVISION,
+            )
+        else:
+            logger.error(f"Failed to load embedder: {e}")
+            raise
+
+
+def _load():
+    with _load_lock:
+        _load_unlocked()
 
 def unload():
     global _model
@@ -75,12 +106,13 @@ def embed_chunks(chunks: List[ChunkRecord]) -> None:
     logger.info(f"Embedding {len(texts)} chunks...")
     
     try:
-        embeddings = _model.encode(
-            texts,
-            task="retrieval.passage",
-            batch_size=config.EMBEDDING_BATCH,
-            show_progress_bar=True
-        )
+        with _inference_lock:
+            embeddings = _model.encode(
+                texts,
+                task="retrieval.passage",
+                batch_size=config.EMBEDDING_BATCH,
+                show_progress_bar=True
+            )
         
         for chunk, emb in zip(chunks, embeddings):
             chunk.embedding = emb.tolist()
@@ -94,20 +126,21 @@ def embed_chunks(chunks: List[ChunkRecord]) -> None:
         gc.collect()
         
         _model.to("cpu")
-        embeddings = _model.encode(
-            texts,
-            task="retrieval.passage",
-            batch_size=config.EMBEDDING_BATCH,
-            show_progress_bar=True
-        )
+        with _inference_lock:
+            embeddings = _model.encode(
+                texts,
+                task="retrieval.passage",
+                batch_size=max(1, config.EMBEDDING_BATCH // 2),
+                show_progress_bar=True
+            )
         
         for chunk, emb in zip(chunks, embeddings):
             chunk.embedding = emb.tolist()
             
         # Try to restore
-        if "cuda" in config.CUDA_DEVICE:
+        if _resolve_device().startswith("cuda"):
             try:
-                _model.to(config.CUDA_DEVICE)
+                _model.to(_resolve_device())
             except:
                 pass
 
@@ -117,11 +150,12 @@ def embed_query(query: str) -> List[float]:
         _load()
         
     try:
-        emb = _model.encode(
-            query,
-            task="retrieval.query",
-            show_progress_bar=False
-        )
+        with _inference_lock:
+            emb = _model.encode(
+                query,
+                task="retrieval.query",
+                show_progress_bar=False
+            )
         return emb.tolist()
     except Exception as e:
         logger.error(f"Failed to embed query: {e}")

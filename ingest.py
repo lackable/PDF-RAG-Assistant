@@ -1,7 +1,7 @@
 import argparse
 import sys
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from pypdf import PdfReader
 from tqdm import tqdm
 import multiprocessing
@@ -18,7 +18,8 @@ import transformers
 import config
 from pipeline.logger import setup_logging
 import logging
-from pipeline import docstore, chroma_store, bm25_store, parser, image_vlm, md_builder, chunker, embedder
+from pipeline import docstore, chroma_store, bm25_store, parser, md_builder, chunker, embedder, corpus_manifest
+from datetime import datetime, timezone
 
 def run_pipeline(pdf_path: Path, force_reingest: bool):
     logger = logging.getLogger("ingest")
@@ -31,9 +32,10 @@ def run_pipeline(pdf_path: Path, force_reingest: bool):
         return
         
     if force_reingest:
-        logger.info(f"Force reingest for {source_file}: Deleting old data")
-        docstore.delete_pdf(pdf_stem)
-        chroma_store.delete_by_pdf(pdf_stem)
+        logger.info(
+            "Force reingest for %s: keeping the active version until replacement validation",
+            source_file,
+        )
         
     try:
         reader = PdfReader(str(pdf_path))
@@ -49,7 +51,7 @@ def run_pipeline(pdf_path: Path, force_reingest: bool):
     page_results = {}
     
     with ProcessPoolExecutor(max_workers=config.PARSE_WORKERS) as pool:
-        batch_size = 5
+        batch_size = config.PARSE_BATCH_SIZE
         batches = [list(range(i, min(i + batch_size, total_pages + 1))) for i in range(1, total_pages + 1, batch_size)]
         futures = {pool.submit(parser.parse_page_batch, (str(pdf_path), batch)): batch for batch in batches}
         
@@ -65,6 +67,16 @@ def run_pipeline(pdf_path: Path, force_reingest: bool):
                 logger.error(f"Failed to parse a batch: {e}")
                 pbar.update(len(futures[future]))
         pbar.close()
+
+    missing_pages = sorted(set(range(1, total_pages + 1)) - set(page_results))
+    if missing_pages:
+        logger.error(
+            "Aborting %s: %s pages failed parsing (%s)",
+            source_file,
+            len(missing_pages),
+            missing_pages[:20],
+        )
+        return
             
     # Phase 2: Sequential VLM and Markdown generation
     logger.info("Phase 2: VLM Image Processing & Markdown Assembly")
@@ -94,23 +106,50 @@ def run_pipeline(pdf_path: Path, force_reingest: bool):
     # image_vlm.unload()
     
     embedder.embed_chunks(chunks)
+
+    ingested_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    for record in chunks:
+        record.ingested_at = ingested_at
     
     # Unload the embedder so the next PDF's VLM load has full VRAM
     embedder.unload()
     
-    # Phase 6: Parallel Writes
-    logger.info("Phase 6: Saving to Stores")
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        f1 = executor.submit(docstore.append_pdf, pdf_stem, source_file, total_pages, chunks)
-        f2 = executor.submit(chroma_store.upsert, chunks)
+    # Phase 6/7: Versioned sequential commit. The old PDF is never deleted
+    # before its complete replacement has parsed and embedded successfully.
+    logger.info("Phase 6: Committing stores")
+    previous_store = docstore._load_store()
+    previous_ids = {
+        item["chunk_id"]
+        for item in previous_store.get("chunks", [])
+        if item.get("pdf_stem") == pdf_stem
+    }
+    new_ids = {record.chunk_id for record in chunks}
+    corpus_manifest.write("updating", pdf_stem=pdf_stem)
+    docstore_committed = False
+    try:
+        chroma_store.upsert(chunks)
+        docstore.replace_pdf(pdf_stem, source_file, total_pages, chunks)
+        docstore_committed = True
+        chroma_store.delete_ids(sorted(previous_ids - new_ids))
 
-        f1.result()
-        f2.result()
-
-    # Phase 7: Rebuild persistent BM25 index
-    # Must happen after docstore write (f1) so the new chunks are included.
-    logger.info("Phase 7: Rebuilding BM25 index")
-    bm25_store.build_index()
+        logger.info("Phase 7: Rebuilding BM25 index")
+        bm25_store.build_index()
+        store = docstore._load_store()
+        corpus_manifest.write(
+            "ready",
+            pdf_stem=pdf_stem,
+            document_count=len(store.get("pdfs", {})),
+            chunk_count=len(store.get("chunks", [])),
+        )
+    except Exception as exc:
+        if not docstore_committed:
+            try:
+                chroma_store.delete_ids(sorted(new_ids - previous_ids))
+            except Exception:
+                logger.exception("Failed to remove staged vectors during rollback")
+        corpus_manifest.write("failed", pdf_stem=pdf_stem, error=type(exc).__name__)
+        logger.exception("Corpus commit failed for %s", source_file)
+        return
 
     logger.info(f"Successfully completed {source_file}")
 
@@ -145,7 +184,6 @@ def main():
     logger.info(f"Found {len(pdf_files)} PDFs to process.")
     
     # Load singletons
-    from pipeline import image_vlm, embedder
     logger.info("Pre-loading models...")
     # image_vlm._load()
     
