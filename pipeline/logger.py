@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import json
+from logging.handlers import RotatingFileHandler
 from rich.logging import RichHandler
 import config
 
@@ -39,7 +40,12 @@ def setup_logging():
     logger.addHandler(rich_handler)
     
     # JSON File Handler for machine-readable audit
-    file_handler = logging.FileHandler(config.LOG_FILE)
+    file_handler = RotatingFileHandler(
+        config.LOG_FILE,
+        maxBytes=config.LOG_MAX_BYTES,
+        backupCount=config.LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     file_handler.setLevel(logging.DEBUG)
     file_handler.setFormatter(JsonFormatter())
     logger.addHandler(file_handler)

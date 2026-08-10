@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 _bm25: Optional[BM25Okapi] = None
 _corpus_chunks: List[Dict[str, Any]] = []          # parallel list → BM25 rows
+_loaded_mtime_ns: Optional[int] = None
 
 
 # --------------------------------------------------------------------------- #
@@ -119,12 +120,13 @@ def _load_from_disk() -> bool:
     Load index from BM25_STORE_PATH into the in-memory singletons.
     Returns True on success, False if the file is missing or corrupt.
     """
-    global _bm25, _corpus_chunks
+    global _bm25, _corpus_chunks, _loaded_mtime_ns
     try:
         with open(config.BM25_STORE_PATH, "rb") as f:
             payload = pickle.load(f)
         _bm25 = payload["bm25"]
         _corpus_chunks = payload["chunks"]
+        _loaded_mtime_ns = os.stat(config.BM25_STORE_PATH).st_mtime_ns
         logger.info(f"BM25 store loaded from disk  ({len(_corpus_chunks)} chunks)")
         return True
     except FileNotFoundError:
@@ -149,7 +151,7 @@ def build_index() -> None:
       • By ingest.py after every successful PDF ingest or deletion.
       • Lazily on the first query when no pickle exists.
     """
-    global _bm25, _corpus_chunks
+    global _bm25, _corpus_chunks, _loaded_mtime_ns
 
     store = docstore._load_store()
     chunks = store.get("chunks", [])
@@ -160,9 +162,10 @@ def build_index() -> None:
     ]
 
     _corpus_chunks = chunks
-    _bm25 = BM25Okapi(tokenized)
+    _bm25 = BM25Okapi(tokenized) if tokenized else None
 
     _save_to_disk()
+    _loaded_mtime_ns = os.stat(config.BM25_STORE_PATH).st_mtime_ns
 
     # Free the tokenized list — BM25Okapi keeps its own internal copy
     del tokenized
@@ -173,7 +176,14 @@ def build_index() -> None:
 
 def _ensure_index() -> None:
     """Guarantee the in-memory index is ready, loading or building as needed."""
-    if _bm25 is None:
+    disk_mtime = (
+        os.stat(config.BM25_STORE_PATH).st_mtime_ns
+        if os.path.exists(config.BM25_STORE_PATH)
+        else None
+    )
+    if disk_mtime is not None and disk_mtime != _loaded_mtime_ns:
+        _load_from_disk()
+    elif _bm25 is None and not _corpus_chunks:
         if not _load_from_disk():
             build_index()
 
@@ -205,10 +215,17 @@ def query(
         return []
 
     tokens = _tokenize(query_text)
+    if not tokens or _bm25 is None:
+        return []
     scores = _bm25.get_scores(tokens)           # ndarray, length = len(_corpus_chunks)
 
     # Apply pdf_stem filter *before* sorting to avoid ranking filtered-out chunks
-    indexed: List[tuple] = list(enumerate(scores))
+    minimum_score = max(0.0, config.MIN_BM25_SCORE)
+    indexed: List[tuple] = [
+        (index, score)
+        for index, score in enumerate(scores)
+        if float(score) > minimum_score
+    ]
     if filter_pdf_stems:
         pdf_set = set(filter_pdf_stems)
         indexed = [

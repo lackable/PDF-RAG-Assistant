@@ -1,0 +1,14 @@
+services:
+  pdf-rag:
+    build: .
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./content:/app/content
+      - ./docstore:/app/docstore
+      - ./chroma_db:/app/chroma_db
+      - ./sessions:/app/sessions
+      - ./logs:/app/logs
+    restart: unless-stopped

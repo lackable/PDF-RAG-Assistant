@@ -14,6 +14,36 @@ _enc = tiktoken.get_encoding("cl100k_base")
 def _hash_id(source_file: str, index: int) -> str:
     return hashlib.sha256(f"{source_file}:{index}".encode("utf-8")).hexdigest()
 
+
+def _split_table_rows(lines: List[str], context_header: str) -> List[str]:
+    """Split large Markdown tables while repeating their header rows."""
+    if not lines:
+        return []
+
+    has_separator = len(lines) > 1 and bool(
+        re.match(r"^\s*\|?\s*:?-{3,}", lines[1])
+    )
+    header = lines[:2] if has_separator else lines[:1]
+    rows = lines[len(header):]
+    prefix = f"{context_header}\n\n" if context_header else ""
+    if not rows:
+        return [prefix + "\n".join(lines)]
+
+    parts: List[str] = []
+    current = list(header)
+    for row in rows:
+        candidate = prefix + "\n".join(current + [row])
+        if (
+            len(_enc.encode(candidate)) > config.TABLE_CHUNK_SIZE
+            and len(current) > len(header)
+        ):
+            parts.append(prefix + "\n".join(current))
+            current = list(header)
+        current.append(row)
+    if len(current) > len(header) or not parts:
+        parts.append(prefix + "\n".join(current))
+    return parts
+
 def _get_pages_for_span(start_char: int, end_char: int, page_map: List[Tuple[int, int]]) -> List[int]:
     """Determine which pages a character span covers based on the page map."""
     pages = set()
@@ -210,23 +240,20 @@ def chunk(full_md: str, pdf_stem: str, source_file: str) -> List[ChunkRecord]:
                 context_sentences = sentences[-config.TABLE_CONTEXT_SENTENCES:] if len(sentences) >= config.TABLE_CONTEXT_SENTENCES else sentences
                 context_header = ' '.join(context_sentences)
                 
-            chunk_content = raw_text
-            if context_header:
-                chunk_content = f"{context_header}\n\n{raw_text}"
-                
             pages = _get_pages_for_span(start_offset, end_offset, page_map)
-            
-            records.append(ChunkRecord(
-                chunk_id=_hash_id(source_file, global_chunk_idx),
-                source_file=source_file,
-                pdf_stem=pdf_stem,
-                page_numbers=pages,
-                element_type="table",
-                chunk_index=global_chunk_idx,
-                text_for_embedding=chunk_content,
-                raw_content=chunk_content
-            ))
-            global_chunk_idx += 1
+
+            for chunk_content in _split_table_rows(segment["lines"], context_header):
+                records.append(ChunkRecord(
+                    chunk_id=_hash_id(source_file, global_chunk_idx),
+                    source_file=source_file,
+                    pdf_stem=pdf_stem,
+                    page_numbers=pages,
+                    element_type="table",
+                    chunk_index=global_chunk_idx,
+                    text_for_embedding=chunk_content,
+                    raw_content=chunk_content
+                ))
+                global_chunk_idx += 1
 
     logger.info(f"[{pdf_stem}] Produced {len(records)} chunks")
     return records

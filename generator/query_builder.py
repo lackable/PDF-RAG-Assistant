@@ -1,3 +1,6 @@
+import config
+
+
 def build_master_query(history: list[dict], current_input: str) -> str:
     """
     Constructs the master query for retrieval on follow-up turns.
@@ -17,7 +20,10 @@ def build_master_query(history: list[dict], current_input: str) -> str:
         return current_input
         
     inputs = []
-    for msg in history[anchor_idx:]:
+    relevant = history[anchor_idx:][-config.MAX_HISTORY_MESSAGES:]
+    for msg in relevant:
+        if msg.get("agent_state") == "greeting":
+            continue
         inp = msg.get("input", "").strip()
         if inp:
             inputs.append(inp)
@@ -26,4 +32,7 @@ def build_master_query(history: list[dict], current_input: str) -> str:
     if current:
         inputs.append(current)
     
-    return " , ".join(inputs)
+    if not inputs:
+        return current_input.strip()
+    per_input = max(128, config.MAX_HISTORY_CHARS // len(inputs))
+    return "\n".join(value[:per_input] for value in inputs)

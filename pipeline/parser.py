@@ -4,6 +4,7 @@ from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
 import torch
+import config
 
 try:
     import torch._dynamo
@@ -15,13 +16,11 @@ logger = logging.getLogger(__name__)
 
 def _build_converter() -> DocumentConverter:
     opts = PdfPipelineOptions()
-    # Always ON based on user requirement
-    opts.do_ocr = True               
+    opts.do_ocr = config.DO_OCR
     opts.do_table_structure = True
-    # opts.images_scale = 2.0
-    # opts.generate_picture_images = True
-    # opts.generate_table_images = True
-    # opts.do_picture_classification = True
+    if config.ENABLE_IMAGE_VLM:
+        opts.images_scale = 2.0
+        opts.generate_picture_images = True
     
     return DocumentConverter(
         allowed_formats=[InputFormat.PDF],
@@ -52,6 +51,8 @@ def parse_page_batch(args: Tuple[str, list[int]]) -> Dict[int, Dict[str, Any]]:
             results[page_no] = result.document.export_to_dict()
         except Exception as e:
             logger.error(f"Error parsing page {page_no} of {pdf_path}: {e}")
-            raise e
+            # Return other successful pages from this batch. The coordinator
+            # validates completeness and aborts the commit if any page is absent.
+            continue
             
     return results
